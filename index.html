@@ -86,6 +86,7 @@
   <section id="live" class="active">
     <div class="row" style="margin-bottom:12px">
       <button id="btnLive" disabled>▶ Canlı izlemeyi başlat</button>
+      <button id="btnResetMax" style="flex:0 0 auto">Maks. sıfırla</button>
     </div>
     <div class="grid" id="gauges"></div>
     <p class="note">Gri kartlar aracın desteklemediği değerlerdir. Değerler yaklaşık 1–2 saniyede bir güncellenir (adaptöre ve araca bağlı).</p>
@@ -315,14 +316,21 @@ const PIDS=[
   {pid:0x07,name:'Uzun yakıt düzelt.',unit:'%',max:25,f:b=>(b[0]-128)*100/128,d:1},
   {pid:0x42,name:'ECU voltajı',unit:'V',max:16,f:b=>(b[0]*256+b[1])/1000,d:2},
   {pid:0x46,name:'Dış hava',unit:'°C',max:50,f:b=>b[0]-40,d:0},
+  {pid:0x23,name:'Yakıt rayı basıncı',unit:'bar',max:2000,f:b=>(b[0]*256+b[1])/10,d:0},
+  {pid:0x33,name:'Atmosfer basıncı',unit:'kPa',max:110,f:b=>b[0],d:0},
+  {pid:0x2C,name:'EGR komutu',unit:'%',max:100,f:b=>b[0]*100/255,d:0},
+  {pid:0x0E,name:'Ateşleme avansı',unit:'°',max:60,f:b=>b[0]/2-64,d:1},
 ];
+const BOOST={pid:'boost',name:'Turbo basıncı (MAP − atm.)',unit:'bar',max:2.5,d:2};
+let lastMap=null, lastBaro=101, maxV={};
 
 function renderGauges(){
-  const g=$('gauges'); g.innerHTML='';
-  for(const p of PIDS){
-    const ok=supported.size===0||supported.has(p.pid);
+  const g=$('gauges'); g.innerHTML=''; maxV={};
+  const list=(supported.size===0||supported.has(0x0B))?[BOOST,...PIDS]:PIDS;
+  for(const p of list){
+    const ok=p===BOOST||supported.size===0||supported.has(p.pid);
     const c=document.createElement('div'); c.className='card'+(ok?'':' na'); c.id='g'+p.pid;
-    c.innerHTML=`<div class="lbl">${p.name}</div><div class="val">${ok?'–':'yok'}<span class="unit">${ok?p.unit:''}</span></div><div class="bar"><i></i></div>`;
+    c.innerHTML=`<div class="lbl">${p.name}</div><div class="val">${ok?'–':'yok'}<span class="unit">${ok?p.unit:''}</span></div><div class="bar"><i></i></div><div class="lbl mx" style="margin-top:6px"></div>`;
     g.appendChild(c);
   }
 }
@@ -333,10 +341,18 @@ function setGauge(p,v){
   const pct=Math.max(0,Math.min(100,Math.abs(v)/p.max*100));
   const bar=c.querySelector('.bar i'); bar.style.width=pct+'%';
   bar.style.background = (p.pid===0x05 && v>105)||(p.pid===0x0C && v>5500) ? 'var(--err)' : 'var(--accent)';
+  if(maxV[p.pid]===undefined||v>maxV[p.pid]) maxV[p.pid]=v;
+  c.querySelector('.mx').textContent='maks: '+maxV[p.pid].toFixed(p.d)+' '+p.unit;
+  if(p.pid===0x33) lastBaro=v;
+  if(p.pid===0x0B){ lastMap=v; setGauge(BOOST,Math.max(0,(lastMap-lastBaro)/100)); }
 }
+function resetMax(){ maxV={}; document.querySelectorAll('.mx').forEach(e=>e.textContent=''); }
 
 async function liveLoop(){
-  const list=PIDS.filter(p=>supported.size===0||supported.has(p.pid));
+  const all=PIDS.filter(p=>supported.size===0||supported.has(p.pid));
+  // Devir, turbo (MAP) ve gaz pedalı daha sık okunur
+  const prio=all.filter(p=>[0x0C,0x0B,0x11].includes(p.pid)), rest=all.filter(p=>!prio.includes(p));
+  const list=[]; rest.forEach((p,i)=>{ if(i%3===0) list.push(...prio); list.push(p); }); if(!rest.length) list.push(...prio);
   while(liveOn&&connected){
     for(const p of list){
       if(!liveOn||!connected) break;
@@ -489,6 +505,7 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
 $('btnConnect').onclick=connect;
 $('btnDisconnect').onclick=disconnect;
 $('btnLive').onclick=toggleLive;
+$('btnResetMax').onclick=resetMax;
 $('btnReadDtc').onclick=readDtcs;
 $('btnClearDtc').onclick=()=>$('modal').classList.add('show');
 $('mNo').onclick=()=>$('modal').classList.remove('show');
