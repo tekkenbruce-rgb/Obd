@@ -88,6 +88,14 @@
       <button id="btnLive" disabled>▶ Canlı izlemeyi başlat</button>
       <button id="btnResetMax" style="flex:0 0 auto">Maks. sıfırla</button>
     </div>
+    <div class="row" style="margin-bottom:10px">
+      <button id="btnFast" style="flex:1">⚡ Turbo testi modu: kapalı</button>
+    </div>
+    <div class="card" id="bandCard" style="margin-bottom:10px">
+      <div class="lbl">Devir aralığına göre en yüksek turbo basıncı (bar)</div>
+      <table id="bandTable" style="margin-top:6px"></table>
+      <div class="lbl" style="margin-top:6px">Tam gazda dolan bir tablo, hangi devirde basıncın düştüğünü gösterir. 1,52 bar sensörün üst sınırıdır.</div>
+    </div>
     <div class="grid" id="gauges"></div>
     <p class="note">Gri kartlar aracın desteklemediği değerlerdir. Değerler yaklaşık 1–2 saniyede bir güncellenir (adaptöre ve araca bağlı).</p>
   </section>
@@ -328,7 +336,8 @@ const PIDS=[
   {pid:0x0D,name:'Hız',unit:'km/s',max:220,f:b=>b[0],d:0},
   {pid:0x05,name:'Soğutma suyu',unit:'°C',max:130,f:b=>b[0]-40,d:0},
   {pid:0x04,name:'Motor yükü',unit:'%',max:100,f:b=>b[0]*100/255,d:0},
-  {pid:0x11,name:'Gaz kelebeği',unit:'%',max:100,f:b=>b[0]*100/255,d:0},
+  {pid:0x49,name:'Gaz pedalı',unit:'%',max:100,f:b=>b[0]*100/255,d:0},
+  {pid:0x11,name:'Emme klapesi',unit:'%',max:100,f:b=>b[0]*100/255,d:0},
   {pid:0x0F,name:'Emme havası',unit:'°C',max:80,f:b=>b[0]-40,d:0},
   {pid:0x0B,name:'Manifold basıncı',unit:'kPa',max:255,f:b=>b[0],d:0},
   {pid:0x10,name:'Hava akışı (MAF)',unit:'g/s',max:200,f:b=>(b[0]*256+b[1])/100,d:1},
@@ -344,7 +353,15 @@ const PIDS=[
   {pid:0x0E,name:'Ateşleme avansı',unit:'°',max:60,f:b=>b[0]/2-64,d:1},
 ];
 const BOOST={pid:'boost',name:'Turbo basıncı (MAP − atm.)',unit:'bar',max:2.5,d:2};
-let lastMap=null, lastBaro=101, maxV={};
+let lastMap=null, lastBaro=101, maxV={}, lastRpm=0, fastMode=false;
+const BANDS=[[0,1500],[1500,2000],[2000,2500],[2500,3000],[3000,3500],[3500,9000]];
+let bandMax=BANDS.map(()=>null);
+function renderBands(){
+  $('bandTable').innerHTML=BANDS.map((b,i)=>{const v=bandMax[i];
+    const lbl=b[1]>8000?b[0]+'+ rpm':b[0]+'–'+b[1]+' rpm';
+    const col=v===null?'var(--muted)':(b[0]>=1500&&v<0.6?'var(--err)':'var(--ok)');
+    return `<tr><td>${lbl}</td><td style="color:${col};text-align:right">${v===null?'–':v.toFixed(2)}</td></tr>`;}).join('');
+}
 
 function renderGauges(){
   const g=$('gauges'); g.innerHTML=''; maxV={};
@@ -366,17 +383,19 @@ function setGauge(p,v){
   if(maxV[p.pid]===undefined||v>maxV[p.pid]) maxV[p.pid]=v;
   c.querySelector('.mx').textContent='maks: '+maxV[p.pid].toFixed(p.d)+' '+p.unit;
   if(p.pid===0x33) lastBaro=v;
+  if(p.pid===0x0C) lastRpm=v;
+  if(p===BOOST && lastRpm>0){ const i=BANDS.findIndex(b=>lastRpm>=b[0]&&lastRpm<b[1]); if(i>=0&&(bandMax[i]===null||v>bandMax[i])){ bandMax[i]=v; renderBands(); } }
   if(p.pid===0x0B){ lastMap=v; setGauge(BOOST,Math.max(0,(lastMap-lastBaro)/100)); }
 }
-function resetMax(){ maxV={}; document.querySelectorAll('.mx').forEach(e=>e.textContent=''); }
+function resetMax(){ bandMax=BANDS.map(()=>null); renderBands(); maxV={}; document.querySelectorAll('.mx').forEach(e=>e.textContent=''); }
 
 async function liveLoop(){
   const all=PIDS.filter(p=>supported.size===0||supported.has(p.pid));
   // Devir, turbo (MAP) ve gaz pedalı daha sık okunur
-  const prio=all.filter(p=>[0x0C,0x0B,0x11].includes(p.pid)), rest=all.filter(p=>!prio.includes(p));
+  const prio=all.filter(p=>[0x0C,0x0B,0x49].includes(p.pid)), rest=all.filter(p=>!prio.includes(p));
   const list=[]; rest.forEach((p,i)=>{ if(i%3===0) list.push(...prio); list.push(p); }); if(!rest.length) list.push(...prio);
   while(liveOn&&connected){
-    for(const p of list){
+    for(const p of (fastMode?prio.concat(all.filter(x=>x.pid===0x04)):list)){
       if(!liveOn||!connected) break;
       const hex=p.pid.toString(16).padStart(2,'0').toUpperCase();
       try{ const r=await send('01'+hex+'1',2500); const b=parseMode01(r,hex); if(b&&b.length) setGauge(p,p.f(b)); }catch{}
@@ -613,6 +632,8 @@ $('btnConnect').onclick=connect;
 $('btnDisconnect').onclick=disconnect;
 $('btnLive').onclick=toggleLive;
 $('btnResetMax').onclick=resetMax;
+$('btnFast').onclick=()=>{ fastMode=!fastMode; $('btnFast').textContent='⚡ Turbo testi modu: '+(fastMode?'AÇIK (sadece devir, turbo, pedal, yük)':'kapalı'); $('btnFast').className=fastMode?'primary':''; };
+renderBands();
 $('btnBmwRead').onclick=bmwRead;
 $('btnBmwClear').onclick=()=>$('bmwModal').classList.add('show');
 $('bNo').onclick=()=>$('bmwModal').classList.remove('show');
