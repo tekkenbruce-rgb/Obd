@@ -91,6 +91,15 @@
     <div class="row" style="margin-bottom:10px">
       <button id="btnFast" style="flex:1">⚡ Turbo testi modu: kapalı</button>
     </div>
+ <div class="card" style="margin-bottom:10px">
+      <div class="row">
+        <button id="btnRec" disabled>⏺ Kayıt başlat</button>
+        <button id="btnCsv" disabled>⬇ Kaydı indir</button>
+      </div>
+      <canvas id="chart" style="width:100%;height:220px;display:block;margin-top:10px"></canvas>
+      <div class="lbl" id="chartInfo" style="margin-top:6px">Kayıt başlatınca devir, turbo, pedal ve yük zamanla çizilir.</div>
+      <div class="lbl" style="margin-top:4px"><span style="color:#3fb6ff">■ Turbo (bar)</span> &nbsp; <span style="color:#ffb020">■ Devir (÷1000)</span> &nbsp; <span style="color:#3fd17f">■ Pedal (%÷50)</span> &nbsp; <span style="color:#b48cff">■ Yük (%÷50)</span></div>
+    </div>
     <div class="card" id="bandCard" style="margin-bottom:10px">
       <div class="lbl">Devir aralığına göre en yüksek turbo basıncı (bar)</div>
       <table id="bandTable" style="margin-top:6px"></table>
@@ -251,7 +260,7 @@ function onDisconnected(){
 }
 
 function toggleUi(on){
-  ['btnDisconnect','btnLive','btnReadDtc','btnClearDtc','btnInfo','btnSend','btnBmwRead','btnBmwClear'].forEach(id=>$(id).disabled=!on);
+  ['btnDisconnect','btnLive','btnRec','btnReadDtc','btnClearDtc','btnInfo','btnSend','btnBmwRead','btnBmwClear'].forEach(id=>$(id).disabled=!on);
   $('btnConnect').disabled=on;
 }
 
@@ -356,6 +365,47 @@ const BOOST={pid:'boost',name:'Turbo basıncı (MAP − atm.)',unit:'bar',max:2.
 let lastMap=null, lastBaro=101, maxV={}, lastRpm=0, fastMode=false;
 const BANDS=[[0,1500],[1500,2000],[2000,2500],[2500,3000],[3000,3500],[3500,9000]];
 let bandMax=BANDS.map(()=>null);
+let rec=false, recT0=0, samples=[], cur={}, drawPending=false;
+function toggleRec(){
+  rec=!rec;
+  if(rec){ samples=[]; recT0=Date.now(); if(!liveOn) toggleLive(); if(!fastMode) $('btnFast').click(); }
+  $('btnRec').textContent=rec?'⏹ Kaydı durdur':'⏺ Kayıt başlat';
+  $('btnRec').className=rec?'danger':'';
+  $('btnCsv').disabled=!samples.length;
+}
+function addSample(){
+  if(!rec) return;
+  samples.push({t:(Date.now()-recT0)/1000,rpm:cur.rpm??null,boost:cur.boost??null,pedal:cur.pedal??null,load:cur.load??null,speed:cur.speed??null});
+  $('btnCsv').disabled=false;
+  if(!drawPending){ drawPending=true; requestAnimationFrame(()=>{drawPending=false; drawChart();}); }
+}
+function drawChart(){
+  const c=$('chart'), dpr=window.devicePixelRatio||1, W=c.clientWidth, H=c.clientHeight;
+  c.width=W*dpr; c.height=H*dpr; const g=c.getContext('2d'); g.scale(dpr,dpr); g.clearRect(0,0,W,H);
+  const L=28,R=8,T=6,B=18, w=W-L-R, h=H-T-B, ymax=5;
+  g.strokeStyle='#2a3340'; g.fillStyle='#8b98a8'; g.font='11px system-ui'; g.lineWidth=1;
+  for(let y=0;y<=ymax;y++){ const py=T+h-y/ymax*h; g.beginPath(); g.moveTo(L,py); g.lineTo(L+w,py); g.stroke(); g.fillText(String(y),6,py+4); }
+  if(!samples.length) return;
+  const tmax=Math.max(10,samples[samples.length-1].t);
+  g.fillText('0 s',L,H-4); g.fillText(tmax.toFixed(0)+' s',L+w-30,H-4);
+  const series=[['boost','#3fb6ff',v=>v],['rpm','#ffb020',v=>v/1000],['pedal','#3fd17f',v=>v/50],['load','#b48cff',v=>v/50]];
+  for(const [k,col,f] of series){
+    g.strokeStyle=col; g.lineWidth=k==='boost'?2.5:1.5; g.beginPath(); let started=false;
+    for(const s of samples){ if(s[k]===null) continue; const x=L+s.t/tmax*w, y=T+h-Math.min(ymax,Math.max(0,f(s[k])))/ymax*h;
+      if(!started){g.moveTo(x,y);started=true;} else g.lineTo(x,y); }
+    g.stroke();
+  }
+  const last=samples[samples.length-1];
+  $('chartInfo').textContent=samples.length+' ölçüm · '+last.t.toFixed(0)+' sn';
+}
+function downloadCsv(){
+  const head='zaman_s,devir_rpm,turbo_bar,pedal_yuzde,yuk_yuzde,hiz_kmh';
+  const rows=samples.map(s=>[s.t.toFixed(2),s.rpm?.toFixed(0)??'',s.boost?.toFixed(3)??'',s.pedal?.toFixed(0)??'',s.load?.toFixed(0)??'',s.speed?.toFixed(0)??''].join(','));
+  const blob=new Blob([head+'\n'+rows.join('\n')],{type:'text/csv'});
+  const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
+  a.download='obd-kayit-'+new Date().toLocaleString('sv').replace(/[: ]/g,'-')+'.csv'; a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),5000);
+}
 function renderBands(){
   $('bandTable').innerHTML=BANDS.map((b,i)=>{const v=bandMax[i];
     const lbl=b[1]>8000?b[0]+'+ rpm':b[0]+'–'+b[1]+' rpm';
@@ -383,7 +433,11 @@ function setGauge(p,v){
   if(maxV[p.pid]===undefined||v>maxV[p.pid]) maxV[p.pid]=v;
   c.querySelector('.mx').textContent='maks: '+maxV[p.pid].toFixed(p.d)+' '+p.unit;
   if(p.pid===0x33) lastBaro=v;
-  if(p.pid===0x0C) lastRpm=v;
+  if(p.pid===0x0C){ lastRpm=v; cur.rpm=v; }
+  if(p.pid===0x49) cur.pedal=v;
+  if(p.pid===0x04) cur.load=v;
+  if(p.pid===0x0D) cur.speed=v;
+  if(p===BOOST){ cur.boost=v; addSample(); }
   if(p===BOOST && lastRpm>0){ const i=BANDS.findIndex(b=>lastRpm>=b[0]&&lastRpm<b[1]); if(i>=0&&(bandMax[i]===null||v>bandMax[i])){ bandMax[i]=v; renderBands(); } }
   if(p.pid===0x0B){ lastMap=v; setGauge(BOOST,Math.max(0,(lastMap-lastBaro)/100)); }
 }
@@ -648,7 +702,11 @@ const sendManual=async()=>{ const c=$('cmd').value.trim().toUpperCase(); if(!c) 
 $('btnSend').onclick=sendManual;
 $('cmd').addEventListener('keydown',e=>{ if(e.key==='Enter') sendManual(); });
 
+$('btnRec').onclick=toggleRec;
+$('btnCsv').onclick=downloadCsv;
+window.addEventListener('resize',()=>drawChart());
 renderGauges();
+drawChart();
 if(!navigator.bluetooth) banner('Web Bluetooth yok: bu sayfayı Android\'de Chrome ile ve https adresinden açmalısın.');
 log('Hazır. Adaptörü takıp kontağı aç, sonra "Bağlan"a bas.');
 </script>
