@@ -102,6 +102,20 @@
     <div class="row" style="margin-top:14px">
       <button class="danger" id="btnClearDtc" disabled>Kodları sil (lambayı söndür)</button>
     </div>
+    <div class="card" style="margin-top:18px">
+      <b>BMW hata hafızası</b> <span class="lbl">(deneysel · F serisi D-CAN)</span>
+      <div class="row" style="margin-top:10px">
+        <select id="bmwEcu" style="flex:2;font:inherit;background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px">
+          <option value="12">Motor (DME/DDE)</option>
+          <option value="18">Şanzıman (EGS)</option>
+          <option value="29">Fren / denge (DSC)</option>
+        </select>
+        <button class="primary" id="btnBmwRead" disabled>Oku</button>
+      </div>
+      <div id="bmwList" style="margin-top:10px"></div>
+      <div class="row" style="margin-top:8px"><button class="danger" id="btnBmwClear" disabled>Bu modülün hafızasını sil</button></div>
+      <p class="note">BMW'nin kendi kodlarıdır (ISTA'daki gibi 6 haneli). Kodu bana gönder ya da ara düğmesine bas.</p>
+    </div>
     <p class="note">Silmeden önce kodları not al. Silme işlemi hazır olma (readiness) testlerini de sıfırlar; araç muayeneye gidecekse birkaç gün sürmek gerekir.</p>
   </section>
 
@@ -138,6 +152,14 @@
     <h3>Arıza kodları silinsin mi?</h3>
     <p class="note" style="color:var(--text)">Kontak açık, motor kapalı olmalı. Tüm kayıtlı kodlar, donmuş kare verileri ve hazır olma testleri silinir. Arıza giderilmediyse lamba tekrar yanar.</p>
     <div class="row"><button id="mNo">Vazgeç</button><button class="danger" id="mYes">Sil</button></div>
+  </div>
+</div>
+
+<div class="modal" id="bmwModal">
+  <div class="box">
+    <h3>BMW modül hafızası silinsin mi?</h3>
+    <p class="note" style="color:var(--text)">Önce kodları not al ya da ekran görüntüsü al. Kontak açık, motor kapalı olmalı. Arıza giderilmediyse kod tekrar gelir.</p>
+    <div class="row"><button id="bNo">Vazgeç</button><button class="danger" id="bYes">Sil</button></div>
   </div>
 </div>
 
@@ -221,7 +243,7 @@ function onDisconnected(){
 }
 
 function toggleUi(on){
-  ['btnDisconnect','btnLive','btnReadDtc','btnClearDtc','btnInfo','btnSend'].forEach(id=>$(id).disabled=!on);
+  ['btnDisconnect','btnLive','btnReadDtc','btnClearDtc','btnInfo','btnSend','btnBmwRead','btnBmwClear'].forEach(id=>$(id).disabled=!on);
   $('btnConnect').disabled=on;
 }
 
@@ -431,6 +453,91 @@ async function clearDtcs(){
   else banner('Silme onaylanmadı (yanıt: '+r+'). Motorun kapalı, kontağın açık olduğundan emin ol.');
 }
 
+/* ============ BMW UDS hata hafızası ============ */
+// Tester 0x6F1, ECU yanıtı 0x600+adres, CAN genişletilmiş adresleme (ilk bayt = hedef adres)
+function parseIsoTp(resp,addr){
+  const want='6'+addr, msgs=[]; let total=null, data=[];
+  for(const raw of resp.split('\n')){
+    const l=raw.replace(/\s/g,'').toUpperCase();
+    if(!l.startsWith(want)) continue;
+    let h=l.slice(3); if(h.startsWith('F1')) h=h.slice(2);
+    const b=[]; for(let i=0;i+1<h.length;i+=2) b.push(parseInt(h.substr(i,2),16));
+    if(!b.length) continue;
+    const t=b[0]>>4;
+    if(t===0) msgs.push(b.slice(1,1+(b[0]&15)));
+    else if(t===1){ total=((b[0]&15)<<8)|b[1]; data=b.slice(2); }
+    else if(t===2&&total!==null){ data.push(...b.slice(1)); if(data.length>=total){ msgs.push(data.slice(0,total)); total=null; data=[]; } }
+  }
+  return {msgs,incomplete:total!==null};
+}
+
+async function bmwSetup(addr,fcVariant){
+  await send('ATSP6'); await send('ATH1'); await send('ATSH6F1');
+  const cea=await send('ATCEA'+addr);
+  if(/\?/.test(cea)) throw new Error('Adaptör genişletilmiş adreslemeyi (ATCEA) desteklemiyor.');
+  await send('ATCRA6'+addr); await send('ATSTFF');
+  if(fcVariant<2){ await send('ATFCSH6F1'); await send('ATFCSD'+(fcVariant===0?addr:'')+'300000'); await send('ATFCSM1'); }
+  else await send('ATFCSM0');
+}
+async function bmwRestore(){ for(const c of ['ATFCSM0','ATCEA','ATCRA','ATSH7DF','ATH0','ATST32']) { try{ await send(c); }catch{} } }
+
+// İsteği gönderir; çok çerçeveli yanıt eksik gelirse farklı akış kontrolüyle tekrar dener
+async function bmwRequest(addr,req,okFirst){
+  let last=null;
+  for(const v of [0,1,2]){
+    await bmwSetup(addr,v);
+    for(let tries=0;tries<3;tries++){
+      const resp=await send(req,8000);
+      const {msgs,incomplete}=parseIsoTp(resp,addr);
+      const ok=msgs.find(m=>m[0]===okFirst);
+      if(ok) return ok;
+      const neg=msgs.find(m=>m[0]===0x7F&&m[2]!==0x78);
+      if(neg) throw new Error('Modül isteği reddetti (kod 0x'+neg[2].toString(16).toUpperCase()+')');
+      last=incomplete?'eksik':(/NO DATA|TIMEOUT/.test(resp)?'yanıt yok':resp);
+      if(!incomplete && !msgs.some(m=>m[0]===0x7F)) break;
+    }
+    if(last==='yanıt yok') break;
+  }
+  throw new Error(last==='yanıt yok'?'Modül yanıt vermedi.':'Yanıt okunamadı ('+last+').');
+}
+
+function hx(n){ return n.toString(16).toUpperCase().padStart(2,'0'); }
+function esc(s){ return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+async function bmwRead(){
+  const addr=$('bmwEcu').value, name=$('bmwEcu').selectedOptions[0].textContent;
+  const wasLive=liveOn; liveOn=false; $('btnLive').textContent='▶ Canlı izlemeyi başlat';
+  $('bmwList').innerHTML='<div class="empty">'+esc(name)+' okunuyor…</div>';
+  try{
+    const m=await bmwRequest(addr,'1902FF',0x59);
+    const codes=[];
+    for(let i=3;i+3<m.length;i+=4){
+      const code=hx(m[i])+hx(m[i+1])+hx(m[i+2]), st=m[i+3];
+      if(code==='000000') continue;
+      codes.push({code,st});
+    }
+    if(!codes.length){ $('bmwList').innerHTML='<div class="empty">✅ '+esc(name)+': hata hafızası boş.</div>'; }
+    else $('bmwList').innerHTML=codes.map(c=>{
+      const active=c.st&0x01, conf=c.st&0x08, pend=c.st&0x04;
+      const tag=active?'Şu an aktif':conf?'Kayıtlı':pend?'Beklemede':'Geçmiş';
+      const q=encodeURIComponent('BMW 525d N47 '+name.split(' ')[0]+' '+c.code);
+      return `<div class="dtc ${active?'perm':pend&&!conf?'pending':''}"><b>${c.code}</b><span class="tag">${tag}</span><span class="tag">durum 0x${hx(c.st)}</span>
+        <p><a style="color:var(--accent)" href="https://www.google.com/search?q=${q}" target="_blank" rel="noopener">Bu kodu ara ↗</a></p></div>`;
+    }).join('');
+  }catch(e){ $('bmwList').innerHTML='<div class="empty">'+esc(e.message)+'<br>Konsol sekmesinin görüntüsünü gönder.</div>'; }
+  await bmwRestore();
+  if(wasLive){ liveOn=true; $('btnLive').textContent='■ Durdur'; liveLoop(); }
+}
+
+async function bmwClear(){
+  $('bmwModal').classList.remove('show');
+  const addr=$('bmwEcu').value;
+  liveOn=false; $('btnLive').textContent='▶ Canlı izlemeyi başlat';
+  try{ await bmwRequest(addr,'14FFFFFF',0x54); $('bmwList').innerHTML='<div class="empty">Silindi. Kontrol için tekrar oku.</div>'; }
+  catch(e){ $('bmwList').innerHTML='<div class="empty">Silinemedi: '+esc(e.message)+'</div>'; }
+  await bmwRestore();
+}
+
 /* ============ Araç bilgisi ============ */
 async function readInfo(){
   const wasLive=liveOn; liveOn=false;
@@ -506,6 +613,10 @@ $('btnConnect').onclick=connect;
 $('btnDisconnect').onclick=disconnect;
 $('btnLive').onclick=toggleLive;
 $('btnResetMax').onclick=resetMax;
+$('btnBmwRead').onclick=bmwRead;
+$('btnBmwClear').onclick=()=>$('bmwModal').classList.add('show');
+$('bNo').onclick=()=>$('bmwModal').classList.remove('show');
+$('bYes').onclick=bmwClear;
 $('btnReadDtc').onclick=readDtcs;
 $('btnClearDtc').onclick=()=>$('modal').classList.add('show');
 $('mNo').onclick=()=>$('modal').classList.remove('show');
