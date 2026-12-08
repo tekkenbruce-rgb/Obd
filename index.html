@@ -360,6 +360,9 @@ const PIDS=[
   {pid:0x33,name:'Atmosfer basıncı',unit:'kPa',max:110,f:b=>b[0],d:0},
   {pid:0x2C,name:'EGR komutu',unit:'%',max:100,f:b=>b[0]*100/255,d:0},
   {pid:0x0E,name:'Ateşleme avansı',unit:'°',max:60,f:b=>b[0]/2-64,d:1},
+  {pid:0x7A,name:'DPF fark basıncı',unit:'mbar',max:200,f:b=>((b[1]*256+b[2])<<16>>16)/100*10,d:0},
+  {pid:0x7B,name:'DPF fark basıncı (2)',unit:'mbar',max:200,f:b=>((b[1]*256+b[2])<<16>>16)/100*10,d:0},
+  {pid:0x7C,name:'DPF giriş sıcaklığı',unit:'°C',max:700,f:b=>(b[1]*256+b[2])/10-40,d:0},
 ];
 const BOOST={pid:'boost',name:'Turbo basıncı (MAP − atm.)',unit:'bar',max:2.5,d:2};
 let lastMap=null, lastBaro=101, maxV={}, lastRpm=0, fastMode=false;
